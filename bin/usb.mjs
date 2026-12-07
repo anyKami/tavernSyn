@@ -67,11 +67,11 @@ export async function main(options = cliOptions()) {
                 waitForSelection: () => server.selection, ask, write: message => console.log(message), signal: cancelled.signal });
             requireThat(!stopping, 'CANCELLED', '已取消 USB 同步。');
             transferring = true; reader?.close(); showChoice(selected);
-            await server.closed;
+            const disconnect = await server.closed;
             const status = session.status();
             if (status.stage === 'completed') console.log('USB 同步已完成。请从正常 TavernSyn 入口启动酒馆。');
-            else if (status.stage === 'failed') throw new SyncError(status.job?.error?.code ?? 'USB_FAILED', status.job?.error?.message ?? 'USB 同步未完成。');
-            else throw new SyncError('USB_CLOSED', 'USB 会话已结束，尚未确认同步完成，请检查电脑终端。');
+            else if (status.job?.error) throw new SyncError(status.job.error.code ?? 'USB_FAILED', status.job.error.message ?? 'USB 同步未完成。');
+            else throw disconnect ?? new SyncError('USB_CLOSED', 'USB 会话已结束，尚未确认同步完成，请检查电脑终端。');
         } else {
             tunnel = await connectUsb({ adb: options.adb ?? 'adb', serial: options.serial, port });
             requireThat(!stopping, 'CANCELLED', '已取消 USB 连接。');
@@ -101,8 +101,11 @@ export async function main(options = cliOptions()) {
         for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.off(signal, signalStop);
         cancelled.abort(); peerConnection?.close(); reader?.close();
         await server?.close().catch(() => {});
-        await tunnel?.close().catch(error => console.error(`USB 转发清理未完成：${error.message}`));
-        try { await session.close(); } finally { log.close(); }
+        try { await session.close(); }
+        finally {
+            await tunnel?.close().catch(error => console.error(`USB 转发清理未完成：${error.message}`));
+            log.close();
+        }
     }
 }
 

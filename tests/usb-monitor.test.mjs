@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
@@ -29,7 +30,7 @@ const request = (url, { method = 'GET', headers = {} } = {}) => new Promise((res
     req.setTimeout(2000, () => req.destroy(new Error('HTTP monitor request timed out')));
     req.once('error', reject); req.end();
 });
-test('managed USB reserves the original ST port as a token-gated read-only progress bridge', { timeout: 15000 }, async () => {
+test('managed USB serves token-gated progress and hands the original port back despite a browser preconnection', { timeout: 15000 }, async () => {
     const state = await fs.mkdtemp(path.join(os.tmpdir(), 'tavernsyn-usb-monitor-'));
     const port = await choosePort(), token = 'a'.repeat(48);
     let bytes = 1048576;
@@ -41,8 +42,12 @@ test('managed USB reserves the original ST port as a token-gated read-only progr
             job: { phase: 'DOWNLOADING', bytes: 2097152, progress: { bytes } } }),
     } });
     const address = device.origin + '/api/plugins/tavernsyn/usb/status';
+    const launcherLease = JSON.stringify({ pid: process.pid, nonce: '00000000-0000-0000-0000-000000000012' });
+    let browserSocket, closing;
     try {
-        await session.reservePort();
+        await fs.writeFile(path.join(state, 'launcher.lock'), launcherLease);
+        await session.open({ managedLauncher: true });
+        await fs.access(path.join(state, 'operation.lock'));
         const authorized = await request(address, { headers: { 'X-TavernSyn-USB-Watch': token } });
         assert.equal(authorized.status, 200);
         assert.equal(authorized.headers['cache-control'], 'no-store');
@@ -56,8 +61,19 @@ test('managed USB reserves the original ST port as a token-gated read-only progr
             { method: 'POST', headers: { 'X-TavernSyn-USB-Watch': token } },
         ]) assert.equal((await request(address, options)).status, 403);
         assert.equal((await request(device.origin + '/', { headers: { 'X-TavernSyn-USB-Watch': token } })).status, 403);
+
+        // Browsers can open TCP before they have an HTTP request to send.
+        const accepted = once(session.reservation, 'connection');
+        browserSocket = net.createConnection(port, '127.0.0.1');
+        await Promise.all([accepted, once(browserSocket, 'connect')]);
+        const disconnected = once(browserSocket, 'close', { signal: AbortSignal.timeout(2000) });
+        closing = session.close();
+        await Promise.all([disconnected, closing]);
+        await assert.rejects(fs.access(path.join(state, 'operation.lock')), { code: 'ENOENT' });
+        assert.equal(await fs.readFile(path.join(state, 'launcher.lock'), 'utf8'), launcherLease);
     } finally {
-        await session.releasePort();
+        browserSocket?.destroy();
+        await (closing ?? session.close());
         await fs.rm(state, { recursive: true, force: true });
     }
     const listener = http.createServer((req, res) => { res.setHeader('Connection', 'close'); res.end('ST restarted'); });

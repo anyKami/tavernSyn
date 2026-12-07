@@ -113,9 +113,12 @@ export class UsbController {
         this.update('selected', { selection: selected });
         // Start the phone's stop before the PC sends /export or /receive.
         await this.prepareOffline();
-        await this.server.closed;
-        requireThat(this.session.stage === 'completed', 'USB_FAILED',
-            this.session.manager.job?.error?.message ?? 'USB 对端未确认完整同步，请核对日志。');
+        const disconnect = await this.server.closed;
+        if (this.session.stage !== 'completed') {
+            const error = this.session.manager.job?.error;
+            if (error) throw new SyncError(error.code ?? 'USB_FAILED', error.message);
+            throw disconnect ?? new SyncError('USB_FAILED', 'USB 对端未确认完整同步，请核对日志。');
+        }
     }
     async computer() {
         this.tunnel = await this.adapter.connectUsb({ port: this.port });
@@ -149,24 +152,29 @@ export class UsbController {
         } finally {
             this.connection?.close();
             await this.server?.close().catch(() => {});
-            await this.tunnel?.close().catch(() => {});
+            // ADB can wait for a disconnected device. Local restart only needs
+            // the file session and its progress listener to have closed.
+            const tunnelCleanup = this.tunnel?.close().catch(() => {});
             try { if (this.session?.opened || this.session?.locks?.length) await this.session.close(); }
             catch (error) { failure ??= error; this.error = safeError(error); this.update('failed', { note: 'USB 任务未能释放全部文件锁，请查看恢复日志。' }); }
-            if (this.stoppedByUsb && !this.lifecycle.stopped && !this.lifecycle.closing) {
+            const needsRecovery = failure?.code === 'RECOVERY_REQUIRED' || this.session?.manager?.job?.phase === 'RECOVERY_REQUIRED';
+            const canRestart = this.stoppedByUsb && !this.lifecycle.closing && !this.session?.opened && !this.session?.locks?.length && !needsRecovery;
+            if (canRestart && !this.lifecycle.stopped) {
                 await this.lifecycle.resume().catch(() => {});
             }
-            if (this.stoppedByUsb && this.lifecycle.stopped && !this.lifecycle.closing && !this.session?.opened) {
+            if (canRestart && this.lifecycle.stopped) {
                 try {
                     const outcome = this.stage;
                     this.update('restarting', { note: 'USB ' + outcome + '，正在重新启动酒馆。' });
                     await this.lifecycle.start();
-                    this.update(outcome, { note: outcome === 'completed' ? 'USB 完整同步已经完成。' : 'USB 未完成，原酒馆已重启。' });
+                    this.update(outcome, { note: outcome === 'completed' ? 'USB 完整同步已经完成。' : '本机酒馆已重新启动，请以接收端记录核对同步结果。' });
                 } catch (error) {
                     this.error = safeError(error);
                     this.update('failed', { note: '酒馆重新启动失败，请查看 server.log 并从受控入口重新启动。' });
                 }
             }
             if (failure) this.log('USB 插件失败：' + this.error?.code + '，' + this.error?.message);
+            await tunnelCleanup;
         }
     }
 }

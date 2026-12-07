@@ -76,7 +76,14 @@ export class UsbSession {
     }
     async releasePort() {
         const server = this.reservation;
-        if (server) { this.reservation = null; server.closeIdleConnections?.(); await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+        if (!server) return;
+        this.reservation = null;
+        await new Promise((resolve, reject) => {
+            server.close(error => error ? reject(error) : resolve());
+            // This listener only serves read-only progress. Retire even browser
+            // preconnections that have not sent their first HTTP request yet.
+            server.closeAllConnections?.();
+        });
     }
     async open({ managedLauncher = false } = {}) {
         requireThat(!this.opened && !this.locks.length, 'USB_SESSION', 'USB 会话已打开。');

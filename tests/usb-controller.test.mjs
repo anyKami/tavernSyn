@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { UsbController, usbMode } from '../helper/usb-controller.mjs';
+import { SyncError } from '../lib/io.mjs';
 
 const wait = async (predicate, message = 'condition not met') => {
     for (let i = 0; i < 100; i++) {
@@ -144,4 +145,49 @@ test('busy or unfinished jobs and invalid receipts refuse connection before touc
     v.manager.busy=false;v.manager.status=async()=>({phase:'RECOVERY_REQUIRED'});
     await assert.rejects(v.connect(),{code:'RECOVERY_REQUIRED'});
     assert.equal(v.lifecycle.stops,0);
+});
+
+test('an unplugged computer releases its local session and restarts while ADB cleans up', async () => {
+    const cleaning = deferred(), release = deferred();
+    const { c, connect, lifecycle } = controller('client', {
+        async connectUsb() {
+            return { origin: 'http://127.0.0.1:45678', close() { cleaning.resolve(); return release.promise; } };
+        },
+        async waitForUsbPeer() {
+            return { peer, token: 'e'.repeat(32), waitForSelection: async () => ({ direction: 'push' }), close() {} };
+        },
+        async syncUsb() { throw new SyncError('USB_NETWORK', 'USB cable disconnected'); },
+    });
+    await connect();
+    try {
+        await cleaning.promise;
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(c.session.opened, false);
+        assert.equal(lifecycle.starts, 1);
+        assert.equal(c.status().error.code, 'USB_NETWORK');
+    } finally {
+        release.resolve();
+        await c.worker;
+    }
+});
+
+test('phone preserves its local recovery error and waits for journal recovery before starting ST', async () => {
+    const closed = deferred();
+    const { c, connect, lifecycle } = controller('serve', {
+        async startUsbServer() {
+            return { connected: Promise.resolve(peer), selection: Promise.resolve({ direction: 'push' }),
+                closed: closed.promise, async close() {} };
+        },
+    });
+    await connect();
+    await wait(() => c.session.opened);
+    const localError = { code: 'RECOVERY_REQUIRED', message: 'Local rollback is incomplete' };
+    c.session.stage = 'failed';
+    c.session.manager.job = { phase: 'RECOVERY_REQUIRED', error: localError };
+    c.session.status = () => ({ job: c.session.manager.job });
+    closed.resolve(new SyncError('USB_NETWORK', 'USB cable disconnected'));
+    await c.worker;
+    assert.equal(lifecycle.starts, 0);
+    assert.equal(c.status().stage, 'failed');
+    assert.deepEqual(c.status().error, localError);
 });

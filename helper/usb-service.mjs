@@ -11,6 +11,9 @@ const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const SHA = /^[a-f0-9]{64}$/;
 const JSON_LIMIT = 1024 * 1024;
 const IO_TIMEOUT = 120000;
+const HEARTBEAT_MS = 5000;
+const PEER_TIMEOUT_MS = 30000;
+const HEARTBEAT_HEADER = 'x-tavernsyn-fast-heartbeat';
 const UPGRADE_MESSAGE = 'USB 服务版本不兼容，请将电脑和手机都更新至最新版本，再重新打开两端的 USB 同步入口。';
 
 function peerIdentity(value, self) {
@@ -53,6 +56,10 @@ function reply(response, status, value) {
     response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length,
         'cache-control': 'no-store', 'connection': 'close', 'x-content-type-options': 'nosniff' }); response.end(body);
 }
+function remoteError(code, message) {
+    if (code === 'RECOVERY_REQUIRED') return new SyncError('USB_REMOTE_RECOVERY_REQUIRED', '手机端需要恢复。' + message);
+    return new SyncError(code, message);
+}
 function endpointOrigin(origin) {
     let url;
     try { url = new URL(origin); } catch { throw new SyncError('USB_ORIGIN', 'USB 地址必须是本机 ADB 转发端口。'); }
@@ -64,11 +71,13 @@ function endpointOrigin(origin) {
 
 /** A single local ADB session. The CLI retains ownership of session.close(). */
 export async function startUsbServer(session, { port = 17653, token = randomBytes(16).toString('hex'), idleMs = 15 * 60 * 1000,
-    beforeTransfer = async () => {}, onFailure = () => {} } = {}) {
+    peerTimeoutMs = PEER_TIMEOUT_MS, beforeTransfer = async () => {}, onFailure = () => {} } = {}) {
     tokenValue(token);
     requireThat(Number.isInteger(port) && port >= 0 && port <= 65535 && Number.isFinite(idleMs) && idleMs > 0, 'USB_CONFIG', 'USB 监听端口或空闲时限无效。');
+    requireThat(Number.isFinite(peerTimeoutMs) && peerTimeoutMs > 0, 'USB_CONFIG', 'USB 心跳时限无效。');
     const auth = Buffer.from(`Bearer ${token}`), pending = new Set();
     let active = null, boundPeer = null, connectNonce = null, selected = null, closing = false, closePromise, idleTimer, closedResolve, connectedResolve, selectionResolve;
+    let fastHeartbeat = false, disconnectReason, payloadBytes;
     const closed = new Promise(resolve => { closedResolve = resolve; });
     const connected = new Promise(resolve => { connectedResolve = resolve; });
     const selection = new Promise(resolve => { selectionResolve = resolve; });
@@ -79,10 +88,19 @@ export async function startUsbServer(session, { port = 17653, token = randomByte
     const run = work => {
         requireThat(!closing, 'USB_CLOSING', 'USB 会话正在关闭。');
         requireThat(!active, 'USB_BUSY', 'USB 任务正在执行，不能并发开始另一项操作。');
-        const task = Promise.resolve().then(work).catch(async error => { await failure(error); throw error; });
+        const task = Promise.resolve().then(work).catch(async error => {
+            if (disconnectReason && ['ECONNRESET', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE', 'ABORT_ERR'].includes(error.code)) error = disconnectReason;
+            await failure(error); throw error;
+        });
         active = task; pending.add(task);
         const done = () => { pending.delete(task); if (active === task) active = null; };
         task.then(done, done); return task;
+    };
+    const runPayload = async (socket, counter, work) => {
+        payloadBytes = () => socket[counter];
+        resetIdle();
+        try { return await run(work); }
+        finally { payloadBytes = undefined; }
     };
     const status = () => ({ ...session.status(), selection: selected, busy: !!active });
     const expectStage = stage => {
@@ -106,7 +124,7 @@ export async function startUsbServer(session, { port = 17653, token = randomByte
         requireThat(!closing, 'USB_CLOSING', 'USB 会话正在关闭。');
         if (selected) return selected;
         expectStage('idle');
-        selected = Object.freeze({ id: randomUUID(), direction, selectedBy }); selectionResolve(selected); return selected;
+        selected = Object.freeze({ id: randomUUID(), direction, selectedBy }); resetIdle(); selectionResolve(selected); return selected;
     };
     const matchSelection = (direction, id, peer) => {
         requireThat(selected && selected.direction === direction, 'USB_DIRECTION', 'USB 操作与两端已选定的同步方向不一致。');
@@ -114,21 +132,38 @@ export async function startUsbServer(session, { port = 17653, token = randomByte
         return matchPeer(peer);
     };
     let server;
-    const close = () => {
+    const close = reason => {
         if (closePromise) return closePromise;
+        disconnectReason = reason;
         closing = true; clearTimeout(idleTimer); connectedResolve(null); selectionResolve(null);
         closePromise = (async () => {
             const stopped = new Promise(resolve => server.close(() => resolve()));
+            // A lost peer can leave a partial HTTP body open. Local filesystem
+            // work (especially apply/rollback) retains its locks until it settles.
+            // On normal shutdown briefly allow final responses to flush. Bare
+            // connections and incomplete headers/bodies cannot delay cleanup.
+            const forceClose = setTimeout(() => server.closeAllConnections(), reason ? 0 : 500);
             server.closeIdleConnections?.();
+            const networkStopped = stopped.finally(() => clearTimeout(forceClose));
             await Promise.all([...pending].map(task => task.catch(() => {})));
-            await stopped; closedResolve();
+            await networkStopped;
+            if (reason && !['completed', 'failed'].includes(session.status().stage)) await failure(reason);
+            closedResolve(reason);
         })();
         return closePromise;
     };
     const resetIdle = () => {
         clearTimeout(idleTimer);
         if (closing) return;
-        idleTimer = setTimeout(() => { if (pending.size) resetIdle(); else void close(); }, idleMs); idleTimer.unref?.();
+        const watchingPeer = selected && fastHeartbeat;
+        const previousBytes = payloadBytes?.();
+        idleTimer = setTimeout(() => {
+            if (watchingPeer && payloadBytes && payloadBytes() > previousBytes) resetIdle();
+            else if (watchingPeer) void close(new SyncError('USB_NETWORK', '电脑 USB 连接已中断，请检查数据线及两端同步结果。'));
+            else if (pending.size) resetIdle();
+            else void close();
+        }, watchingPeer ? peerTimeoutMs : idleMs);
+        idleTimer.unref?.();
     };
     server = http.createServer({ maxHeaderSize: 8192 }, async (request, response) => {
         request.setTimeout(IO_TIMEOUT, () => request.destroy(new SyncError('USB_TIMEOUT', 'USB 接收空闲超时。')));
@@ -150,12 +185,14 @@ export async function startUsbServer(session, { port = 17653, token = randomByte
                 expectStage('idle');
                 requireThat(!boundPeer || (connectNonce === body.nonce && peer.deviceId === boundPeer.deviceId && peer.deviceName === boundPeer.deviceName),
                     'USB_BUSY', 'USB 已连接另一会话，请先关闭原有 USB 同步入口。');
-                bindPeer(peer); connectNonce = body.nonce; resetIdle();
+                bindPeer(peer); connectNonce = body.nonce;
+                fastHeartbeat = request.headers[HEARTBEAT_HEADER] === '1'; resetIdle();
                 reply(response, 200, { ...status(), token }); return;
             }
             const supplied = Buffer.from(typeof request.headers.authorization === 'string' ? request.headers.authorization : '');
             requireThat(supplied.length === auth.length && timingSafeEqual(supplied, auth),
                 'USB_AUTH', 'USB 自动连接已失效，请重新打开两端的 USB 同步入口。');
+            if (route === 'GET /hello') fastHeartbeat = request.headers[HEARTBEAT_HEADER] === '1';
             resetIdle();
             if (route === 'GET /hello' || route === 'GET /status' || route === 'GET /selection') {
                 requireThat(!request.headers['transfer-encoding'] && (!request.headers['content-length'] || request.headers['content-length'] === '0'), 'USB_INPUT', 'USB 查询不能包含请求正文。');
@@ -165,7 +202,7 @@ export async function startUsbServer(session, { port = 17653, token = randomByte
                 expectStage('exported'); matchJob(request.headers['x-tavernsyn-job']);
                 const frozen = session.frozen;
                 requireThat(frozen?.manifest && (frozen.payload || session.payload), 'USB_STAGE', 'USB 快照尚未准备好。');
-                await run(async () => {
+                await runPayload(request.socket, 'bytesWritten', async () => {
                     response.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'connection': 'close',
                         'x-tavernsyn-job': status().job.id, 'x-tavernsyn-digest': frozen.manifest.digest });
                     await pipeline(Readable.from(encodeUsb(frozen.payload || session.payload, frozen.manifest, {
@@ -185,7 +222,7 @@ export async function startUsbServer(session, { port = 17653, token = randomByte
                 const source = matchSelection('push', id, peer);
                 const preparedFull = status().stage === 'receive-ready';
                 if (preparedFull) matchJob(id);
-                const staged = await run(async () => {
+                const staged = await runPayload(request.socket, 'bytesRead', async () => {
                     await beforeTransfer();
                     return session.receive(request, source, id, { onTransferred: async (value, plan) => {
                         // Only clients that prepared this full job may receive
@@ -248,20 +285,25 @@ export async function startUsbServer(session, { port = 17653, token = randomByte
     return { port: server.address().port, token, connected, chooseDirection: direction => chooseDirection(direction), selection, close, closed };
 }
 
-function client(origin, token, signal, timeout) {
+function client(origin, token, signal, timeout, heartbeatMs) {
     const url = endpointOrigin(origin); if (token !== null) tokenValue(token);
     const responses = new Set(), requests = new Set();
-    const request = async (method, route, { json, stream, headers = {} } = {}) => {
+    const request = async (method, route, { json, stream, headers = {}, deadlineMs } = {}) => {
         requireThat(token !== null || (method === 'POST' && route === '/connect'), 'USB_AUTH', 'USB 连接尚未完成。');
         const body = json === undefined ? null : Buffer.from(JSON.stringify(json));
         let req;
         const response = new Promise((resolve, reject) => {
             req = http.request({ hostname: '127.0.0.1', port: Number(url.port), path: route, method, agent: false, signal,
-                headers: { ...(token === null ? {} : { authorization: `Bearer ${token}` }), connection: 'close', ...headers,
+                headers: { ...(token === null ? {} : { authorization: `Bearer ${token}` }), connection: 'close',
+                    ...(heartbeatMs <= HEARTBEAT_MS ? { [HEARTBEAT_HEADER]: '1' } : {}), ...headers,
                     ...(body ? { 'content-type': 'application/json', 'content-length': body.length } : {}) } }, res => {
                 responses.add(res); res.once('close', () => responses.delete(res)); resolve(res);
             });
             req.setTimeout(timeout, () => req.destroy(new SyncError('USB_TIMEOUT', 'USB 连接空闲超时，请检查数据线与手机终端。')));
+            if (deadlineMs) {
+                const deadline = setTimeout(() => req.destroy(new SyncError('USB_TIMEOUT', 'USB 心跳响应超时。')), deadlineMs);
+                req.once('close', () => clearTimeout(deadline));
+            }
             requests.add(req); req.once('close', () => requests.delete(req));
             req.once('error', reject);
         });
@@ -273,7 +315,7 @@ function client(origin, token, signal, timeout) {
             [res] = await Promise.all([response, sent]);
             if (res.statusCode < 200 || res.statusCode >= 300) {
                 const problem = await jsonBody(res).catch(() => null);
-                const error = new SyncError(/^[A-Z][A-Z0-9_]{0,63}$/.test(problem?.error ?? '') ? problem.error : 'USB_HTTP',
+                const error = remoteError(/^[A-Z][A-Z0-9_]{0,63}$/.test(problem?.error ?? '') ? problem.error : 'USB_HTTP',
                     typeof problem?.message === 'string' && problem.message.length <= 1000 ? problem.message
                         : `USB 设备拒绝操作（HTTP ${res.statusCode}）。请检查对方终端及连接状态。`);
                 error.httpStatus = res.statusCode; throw error;
@@ -281,8 +323,8 @@ function client(origin, token, signal, timeout) {
             return res;
         } catch (error) { req.destroy(); res?.destroy(); throw error; }
     };
-    const json = async (method, route, body, { limit = JSON_LIMIT, headers = {} } = {}) => {
-        const res = await request(method, route, { ...(body === undefined ? {} : { json: body }), headers });
+    const json = async (method, route, body, { limit = JSON_LIMIT, headers = {}, deadlineMs } = {}) => {
+        const res = await request(method, route, { ...(body === undefined ? {} : { json: body }), headers, deadlineMs });
         try {
             requireThat(res.headers['content-type']?.split(';')[0] === 'application/json', 'USB_PROTOCOL', 'USB 设备返回了不兼容的控制响应。');
             return await jsonBody(res, limit);
@@ -298,16 +340,27 @@ function followAbort(controller, signal) {
     return () => signal.removeEventListener('abort', abort);
 }
 
+function keepPeerAlive(connection, period) {
+    let pending = false;
+    const timer = setInterval(() => {
+        if (pending) return;
+        pending = true;
+        connection.json('GET', '/status', undefined, { deadlineMs: period }).catch(() => {}).finally(() => { pending = false; });
+    }, period);
+    timer.unref?.();
+    return timer;
+}
+
 /** Automatically connect through the local ADB tunnel; either terminal may choose the direction. */
 export async function connectUsbPeer(session, { origin, pollMs = 500, requestTimeoutMs = IO_TIMEOUT,
-    timeoutMs = 30 * 60 * 1000, signal } = {}) {
+    timeoutMs = 30 * 60 * 1000, heartbeatMs = HEARTBEAT_MS, signal } = {}) {
     requireThat(Number.isFinite(pollMs) && pollMs > 0 && Number.isFinite(timeoutMs) && timeoutMs > 0
-        && Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0, 'USB_CONFIG', 'USB 等待时限无效。');
+        && Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0 && Number.isFinite(heartbeatMs) && heartbeatMs > 0, 'USB_CONFIG', 'USB 等待时限无效。');
     const local = peerIdentity(session.device), controller = new AbortController();
     const unfollow = followAbort(controller, signal);
-    let bootstrap, connection, selected = null, peer, token, timer;
+    let bootstrap, connection, selected = null, peer, token, timer, heartbeat;
     const close = (reason = new SyncError('USB_CANCELLED', 'USB 连接等待已结束。')) => {
-        clearTimeout(timer); unfollow(); controller.abort(reason); bootstrap?.close(); connection?.close();
+        clearTimeout(timer); clearInterval(heartbeat); unfollow(); controller.abort(reason); bootstrap?.close(); connection?.close();
     };
     timer = setTimeout(() => close(new SyncError('USB_TIMEOUT', '等待选择 USB 同步方向超时，请重新打开两端的 USB 同步入口。')), timeoutMs); timer.unref?.();
     const remember = value => {
@@ -318,7 +371,7 @@ export async function connectUsbPeer(session, { origin, pollMs = 500, requestTim
     };
     try {
         controller.signal.throwIfAborted();
-        bootstrap = client(origin, null, controller.signal, requestTimeoutMs);
+        bootstrap = client(origin, null, controller.signal, requestTimeoutMs, heartbeatMs);
         let hello;
         try { hello = await bootstrap.json('POST', '/connect', { protocol: USB_PROTOCOL, peer: local, nonce: randomBytes(16).toString('hex') }); }
         catch (error) {
@@ -330,6 +383,9 @@ export async function connectUsbPeer(session, { origin, pollMs = 500, requestTim
         peer = Object.freeze(peerIdentity(hello, local.deviceId)); token = tokenValue(hello.token);
         if (hello.selection !== null && hello.selection !== undefined) remember(hello.selection);
         connection = client(origin, token, controller.signal, requestTimeoutMs);
+        // Keep proving liveness during the handoff from direction selection
+        // through stopping the PC's ST process and opening the offline session.
+        heartbeat = keepPeerAlive(connection, heartbeatMs);
         const chooseDirection = async direction => {
             controller.signal.throwIfAborted(); directionValue(direction);
             try { return remember(await connection.json('POST', '/select', { peer: local, direction })); }
@@ -361,7 +417,7 @@ export async function connectUsbPeer(session, { origin, pollMs = 500, requestTim
 
 /** The PC transfers the direction selected on either terminal; the target acknowledges each apply. */
 export async function syncUsb(session, { origin, token, direction, confirmPeer = async () => {}, onProgress = () => {},
-    pollMs = 1000, timeoutMs = 30 * 60 * 1000, requestTimeoutMs = IO_TIMEOUT, heartbeatMs = 60000 } = {}) {
+    pollMs = 1000, timeoutMs = 30 * 60 * 1000, requestTimeoutMs = IO_TIMEOUT, heartbeatMs = HEARTBEAT_MS } = {}) {
     directionValue(direction);
     requireThat(Number.isFinite(pollMs) && pollMs > 0 && Number.isFinite(timeoutMs) && timeoutMs > 0
         && Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0 && Number.isFinite(heartbeatMs) && heartbeatMs > 0,
@@ -369,9 +425,9 @@ export async function syncUsb(session, { origin, token, direction, confirmPeer =
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new SyncError('USB_TIMEOUT', 'USB 同步等待超时，请检查目标终端中的实际结果。')), timeoutMs);
     timer.unref?.();
-    let remoteApplyRequested = false, remoteReportedFailure = false, confirmedResult, peer, connection, heartbeat, heartbeatBusy = false;
+    let remoteApplyRequested = false, remoteReportedFailure = false, confirmedResult, peer, connection, heartbeat;
     try {
-        connection = client(origin, token, controller.signal, requestTimeoutMs);
+        connection = client(origin, token, controller.signal, requestTimeoutMs, heartbeatMs);
         const hello = await connection.json('GET', '/hello');
         requireThat(hello.protocol === USB_PROTOCOL, 'USB_PROTOCOL', UPGRADE_MESSAGE);
         requireThat(hello.stage === 'idle', 'USB_STAGE', '对方 USB 已有任务，请等待任务结束后重新打开两端入口。');
@@ -380,11 +436,7 @@ export async function syncUsb(session, { origin, token, direction, confirmPeer =
             && session.status().capabilities?.includes(USB_FULL_CAPABILITY);
         // Snapshot creation and target-side dependency preparation are local
         // operations; keep the connected service alive while they take place.
-        heartbeat = setInterval(() => {
-            if (heartbeatBusy) return;
-            heartbeatBusy = true;
-            connection.json('GET', '/status').catch(() => {}).finally(() => { heartbeatBusy = false; });
-        }, heartbeatMs); heartbeat.unref?.();
+        heartbeat = keepPeerAlive(connection, heartbeatMs);
         requireThat(await confirmPeer(peer) !== false, 'USB_CANCELLED', '已取消 USB 同步，未传输或覆盖数据。');
         const local = peerIdentity(session.device, peer.deviceId);
         const selected = selectionValue(await connection.json('POST', '/select', { peer: local, direction }));
@@ -398,7 +450,7 @@ export async function syncUsb(session, { origin, token, direction, confirmPeer =
                 await onProgress(status);
                 if (status.stage === 'failed') {
                     remoteReportedFailure = true;
-                    throw new SyncError(status.job?.error?.code ?? 'USB_REMOTE_FAILED', status.job?.error?.message ?? '对方 USB 任务失败，请检查目标终端。');
+                    throw remoteError(status.job?.error?.code ?? 'USB_REMOTE_FAILED', status.job?.error?.message ?? '对方 USB 任务失败，请检查目标终端。');
                 }
                 // A stage may be visible while its final status/journal write
                 // is still awaited. Do not race the next operation against it.
@@ -450,9 +502,10 @@ export async function syncUsb(session, { origin, token, direction, confirmPeer =
         return { direction, peer, result: confirmedResult, localResult, cleanupPending };
     } catch (error) {
         let reported = controller.signal.aborted && controller.signal.reason instanceof SyncError ? controller.signal.reason : error;
+        if (reported.code === 'USB_REMOTE_RECOVERY_REQUIRED') remoteReportedFailure = true;
         if (remoteApplyRequested && !confirmedResult && !remoteReportedFailure) {
             reported = new SyncError('USB_RESULT_UNKNOWN', 'USB 目标已收到应用请求，但当前未能核实最终结果。请查看手机终端和恢复记录，勿直接重复覆盖；不能据此认定已经回滚。');
-        } else if (confirmedResult) {
+        } else if (confirmedResult && !remoteReportedFailure) {
             reported = new SyncError('USB_ACK_PENDING', '目标已应用并确认快照，但 USB 完成回执尚未全部交接。请查看两端终端；已应用的数据不会自动回滚。');
         } else if (!(reported instanceof SyncError) && ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ABORT_ERR', 'ETIMEDOUT'].includes(error.code)) {
             reported = new SyncError('USB_NETWORK', 'USB 连接中断或超时，未核实同步完成。请检查数据线及两端终端的任务状态。');
