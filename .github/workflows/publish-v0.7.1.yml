@@ -1,0 +1,43 @@
+name: Publish TavernSyn v0.7.1
+on:
+  push:
+    branches: [release-v0.7.1]
+    paths: [.github/workflows/publish-v0.7.1.yml]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    if: github.repository == 'anyKami/tavernSyn'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TARGET: 52befd96d8097113179ac94fb993a3029c9e279a
+      TAG: v0.7.1
+    steps:
+      - name: Verify tested commit and publish stable release
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_json="$(gh api "repos/$GH_REPO/actions/runs/47836767135")"
+          test "$(jq -r .head_sha <<< "$run_json")" = "$TARGET"
+          test "$(jq -r .conclusion <<< "$run_json")" = success
+          test "$(jq -r .status <<< "$run_json")" = completed
+          test "$(gh api "repos/$GH_REPO/branches/main" --jq .commit.sha)" = "$TARGET"
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo 'Release already exists; refusing to replace it.'
+            exit 1
+          fi
+          gh release create "$TAG" --repo "$GH_REPO" --target "$TARGET" --latest \
+            --title 'TavernSyn v0.7.1 · USB 断线恢复修复' --notes-file - <<'NOTES'
+          - 修复 USB 同步中途拔线后，两端酒馆可能无法重新启动的问题。
+          - 新增连接心跳及传输活跃检测，释放残留进度连接、会话与任务锁；接收端已开始应用或回滚时先安全完成本机操作。
+          - 电脑端不再因等待 ADB 转发清理而阻塞本地重启；接收端已提交但发送端丢失回执时，保留已提交结果。
+          - 保留全量 USB 同步、SHA-256 校验、覆盖前备份与恢复机制。建议 Windows 和 Android Termux 两端同时升级，无需更新 VPS。
+          
+          Windows Node 22、Ubuntu Node 20、Linux 完整集成与 Chromium 检查均通过：[CI](https://github.com/anyKami/tavernSyn/actions/runs/47836767135)。
+          自动化故障注入及真实酒馆进程测试不等同于实体 Windows 与 Android USB 数据线验收。
+          NOTES
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$TARGET"
+          gh release view "$TAG" --repo "$GH_REPO" --json tagName,url,isDraft,isPrerelease
